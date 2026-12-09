@@ -2,18 +2,23 @@
 
 Fixes missing videos (Femme Soule disappearing and the game stopping after the first drink) in **PUKEY GODDESS SHOT TRICK** on Mac via CrossOver.
 
-**All you need:** A CrossOver bottle with the game installed in Windows Steam.
+[Download the installer ZIP](https://github.com/Litehubs/pukey-crossover-video-fix/releases/download/v0.2.0/PUKEY-CrossOver-video-fix-v0.2.0.zip) · [Инструкция на русском](README.ru.md)
+
+You need the game installed in Windows Steam inside a CrossOver bottle and Python 3 on your Mac.
 
 ## Quick Setup
 
-1. Download this repo (**Code → Download ZIP**) and unzip it.
-2. Quit the game if it is open, then double-click **`Install Fix.command`**.
-   *(If macOS blocks it: **Right-click → Open → Open**, or run `bash "Install Fix.command"` in Terminal.)*
+1. Download and unzip the installer ZIP above.
+2. Quit the game and double-click **`Install Fix.command`** in the extracted folder.
 3. Launch the game from Windows Steam in CrossOver.
+
+To run the installer in Terminal, open the extracted folder in Terminal and run `bash "Install Fix.command"`.
 
 ## Uninstall
 
-Quit the game and double-click **`Uninstall Fix.command`**.
+Quit the game and double-click **`Uninstall Fix.command`** if you used the installer. If you installed the fix manually, select the game's shipping EXE in **Wine Configuration → Applications** and remove the `version` override you added under **Libraries**, or restore its previous value. Remove the two DLLs you copied beside that EXE.
+
+The installer saves the game's previous `version` setting so the uninstaller can restore it. Uninstall uses the record from the original installation and respects later edits to the setting.
 
 ---
 
