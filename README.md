@@ -6,7 +6,7 @@ This community patch lets the Windows version of PUKEY GODDESS SHOT TRICK use th
 
 ## What has been tested
 
-On an M4 Mac, the game launched and the fix log showed decoded H.264 frames with CrossOver Preview **20261015 (27.0.0.41073)**, **D3DMetal**, and Steam game build **27229662** (App ID **4150720**). Playing past the first drink has yet to be verified with this package. Results may differ on other builds.
+**The game continued past the first drink** on an M4 Mac using CrossOver Preview **20261015 (27.0.0.41073)**, **D3DMetal**, and Steam game build **27229662** (App ID **4150720**). The game ran from Windows Steam in a regular CrossOver bottle, and the fix log showed decoded H.264 frames. Results may differ on other builds.
 
 ## Install
 
