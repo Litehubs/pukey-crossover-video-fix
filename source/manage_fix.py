@@ -43,6 +43,7 @@ RELEASE_ZIP_URL = (
     "releases/download/v0.1.0/PUKEY-CrossOver-video-fix.zip"
 )
 REG_KEY = rf"HKCU\Software\Wine\AppDefaults\{GAME_EXE_NAME}\DllOverrides"
+FIX_VERSION_OVERRIDE = "native,builtin"
 LOG_REL_PATH = Path("drive_c/ue5-media-fix.log")
 
 sys.path.insert(0, str(SOURCE_DIR))
@@ -431,7 +432,7 @@ def set_version_override(wine_bin: Path, bottle_dir: Path, value: str) -> None:
 
 
 def delete_version_override(wine_bin: Path, bottle_dir: Path) -> bool:
-    if query_version_override(wine_bin, bottle_dir) is None:
+    if query_version_override(wine_bin, bottle_dir) != FIX_VERSION_OVERRIDE:
         return False
     res = run_wine_reg(wine_bin, bottle_dir, ["delete", REG_KEY, "/v", "version", "/f"])
     if res.returncode != 0:
@@ -473,12 +474,22 @@ def inspect_fix_log(bottle_dir: Path) -> None:
 
 
 def read_backup(target: GameTarget) -> dict | None:
-    if not target.backup_path.is_file():
-        return None
     try:
-        return json.loads(target.backup_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        backup = json.loads(target.backup_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError) as err:
+        raise FixError(f"Could not read the installer backup at {target.backup_path}.") from err
+    if not isinstance(backup, dict) or "previous_version_override" not in backup:
+        raise FixError(f"Invalid installer backup at {target.backup_path}.")
+    previous_override = backup["previous_version_override"]
+    if previous_override is not None and not isinstance(previous_override, str):
+        raise FixError(f"Invalid Wine override in the installer backup at {target.backup_path}.")
+    if backup.get("bottle_name") != target.bottle_name or backup.get(
+        "bottle_dir", str(target.bottle_dir.resolve())
+    ) != str(target.bottle_dir.resolve()):
+        raise FixError(f"The installer backup at {target.backup_path} belongs to another bottle.")
+    return backup
 
 
 def print_banner(title: str) -> None:
@@ -540,7 +551,7 @@ def cmd_install(args: argparse.Namespace) -> None:
     print("\n4. Checking Wine configuration (this takes a few seconds)...", flush=True)
     current_override = query_version_override(wine_bin, target.bottle_dir)
 
-    if already_dlls and current_override == "native,builtin":
+    if already_dlls and current_override == FIX_VERSION_OVERRIDE:
         print("   OK: The video fix is already installed and active!")
         inspect_fix_log(target.bottle_dir)
         print_banner("Already Installed - Ready to Play")
@@ -550,6 +561,7 @@ def cmd_install(args: argparse.Namespace) -> None:
     if existing_backup is None:
         backup_data = {
             "bottle_name": target.bottle_name,
+            "bottle_dir": str(target.bottle_dir.resolve()),
             "patch_sha256": patch_sha,
             "real_sha256": sys_sha,
             "previous_version_override": current_override,
@@ -572,8 +584,8 @@ def cmd_install(args: argparse.Namespace) -> None:
     else:
         print("   - version_real.dll already up to date.")
 
-    if current_override != "native,builtin":
-        set_version_override(wine_bin, target.bottle_dir, "native,builtin")
+    if current_override != FIX_VERSION_OVERRIDE:
+        set_version_override(wine_bin, target.bottle_dir, FIX_VERSION_OVERRIDE)
         print("   - Configured Wine DLL override: version = native,builtin (for this game only).")
     else:
         print("   - Wine DLL override already set to native,builtin.")
@@ -601,51 +613,46 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
     print(f"Game folder: {target.win64_dir}\n")
 
     backup = read_backup(target)
+    if backup is None:
+        print("No installation from this script was recorded. Use the manual uninstall instructions if needed.")
+        return
+
+    print("   - Checking the Wine override (this takes a few seconds)...", flush=True)
+    current_override = query_version_override(wine_bin, target.bottle_dir)
+    previous_override = backup["previous_version_override"]
+    if current_override == FIX_VERSION_OVERRIDE and previous_override != current_override:
+        if previous_override is not None:
+            set_version_override(wine_bin, target.bottle_dir, previous_override)
+            print(f"   - Restored previous Wine 'version' override: {previous_override}.")
+        elif delete_version_override(wine_bin, target.bottle_dir):
+            print("   - Removed the installer's Wine 'version' override.")
+
     expected_patch = expected_patch_sha256() if SHA256SUMS_PATH.is_file() else None
     sys_sha = sha256_file(target.system32_version_dll) if target.system32_version_dll.is_file() else None
 
     dst_proxy = target.win64_dir / "version.dll"
     dst_real = target.win64_dir / "version_real.dll"
-    removed_any = False
 
     if dst_proxy.is_file():
         proxy_sha = sha256_file(dst_proxy)
-        allowed = {h for h in (expected_patch, backup.get("patch_sha256") if backup else None) if h}
+        allowed = {h for h in (expected_patch, backup.get("patch_sha256")) if h}
         if proxy_sha in allowed:
             dst_proxy.unlink()
             print("   - Removed version.dll.")
-            removed_any = True
         else:
             print("   - Kept version.dll (does not match this fix — appears to be another mod).")
 
     if dst_real.is_file():
         real_sha = sha256_file(dst_real)
-        allowed_real = {h for h in (sys_sha, backup.get("real_sha256") if backup else None) if h}
+        allowed_real = {h for h in (sys_sha, backup.get("real_sha256")) if h}
         if real_sha in allowed_real:
             dst_real.unlink()
             print("   - Removed version_real.dll.")
-            removed_any = True
         else:
             print("   - Kept version_real.dll (does not match this bottle's system32/version.dll).")
 
-    print("   - Updating Wine configuration (this takes a few seconds)...", flush=True)
-    prev = backup.get("previous_version_override") if backup else None
-    if prev:
-        set_version_override(wine_bin, target.bottle_dir, prev)
-        print(f"   - Restored previous Wine 'version' override: {prev}.")
-        removed_any = True
-    elif delete_version_override(wine_bin, target.bottle_dir):
-        print("   - Removed Wine 'version' override.")
-        removed_any = True
-
-    if target.backup_path.is_file():
-        target.backup_path.unlink()
-        removed_any = True
-
-    if removed_any:
-        print_banner("DONE! Fix Cleanly Removed")
-    else:
-        print_banner("Nothing to Remove (Fix Was Not Installed)")
+    target.backup_path.unlink()
+    print_banner("DONE! Fix Cleanly Removed")
 
 
 def cmd_status(args: argparse.Namespace) -> None:

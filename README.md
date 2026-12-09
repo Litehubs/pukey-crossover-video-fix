@@ -13,7 +13,7 @@ Fixes missing videos (Femme Soule disappearing and the game stopping after the f
 
 ## Uninstall
 
-Quit the game and double-click **`Uninstall Fix.command`**.
+Quit the game and double-click **`Uninstall Fix.command`** if you used the installer. If you installed the fix manually, select the game's shipping EXE in **Wine Configuration → Applications** and remove the `version` override you added under **Libraries**, or restore its previous value. Remove the two DLLs you copied beside that EXE.
 
 ---
 
