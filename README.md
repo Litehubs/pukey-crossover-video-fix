@@ -11,16 +11,20 @@ You need the game installed in Windows Steam inside a CrossOver bottle and Pytho
 ## Quick Setup
 
 1. Download and unzip the installer ZIP above.
-2. Quit the game and double-click **`Install Fix.command`** in the extracted folder.
+2. Quit the game (and it's recommended to shut down the bottle) and double-click **`Install Fix.command`** in the extracted folder.
 3. Launch the game from Windows Steam in CrossOver.
 
 To run the installer in Terminal, open the extracted folder in Terminal and run `bash "Install Fix.command"`.
+
+Use the corresponding file if you use Whisky.
 
 ## Uninstall
 
 Quit the game and double-click **`Uninstall Fix.command`** if you used the installer. If you installed the fix manually, select the game's shipping EXE in **Wine Configuration → Applications** and remove the `version` override you added under **Libraries**, or restore its previous value. Remove the two DLLs you copied beside that EXE.
 
 The installer saves the game's previous `version` setting so the uninstaller can restore it. Uninstall uses the record from the original installation and respects later edits to the setting.
+
+Use the corresponding file if you use Whisky.
 
 ---
 
