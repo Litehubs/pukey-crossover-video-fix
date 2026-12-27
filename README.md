@@ -1,28 +1,33 @@
-# PUKEY GODDESS SHOT TRICK — CrossOver Video Fix
+# PUKEY GODDESS SHOT TRICK · Mac video fix
 
-Fixes missing videos (Femme Soule disappearing and the game stopping after the first drink) in **PUKEY GODDESS SHOT TRICK** on Mac via CrossOver.
+This fix addresses missing videos, Femme Soule disappearing and the game stopping after the first drink.
 
-[Download the installer ZIP](https://github.com/Litehubs/pukey-crossover-video-fix/releases/download/v0.3.0/PUKEY-CrossOver-video-fix-v0.3.0.zip) · [Инструкция на русском](README.ru.md)
+[Русская инструкция](README.ru.md) · [CrossOver v0.3.0 pre-release ZIP](https://github.com/Litehubs/pukey-crossover-video-fix/releases/download/v0.3.0/PUKEY-CrossOver-video-fix-v0.3.0.zip)
 
-**v0.3.0 pre-release** includes beiwater’s fix for resolution changes and adds checks for missing frame dimensions. In-game verification of this build is pending. To upgrade from v0.2.0, close the game and run the new installer once. Use the new uninstaller for rollback.
+## Setup
 
-You need the game installed in Windows Steam inside a CrossOver bottle and Python 3 on your Mac.
+The v0.3.0 ZIP only includes the CrossOver installer. For **Whisky** or **NotProton**, open the branch containing these changes, choose **Code → Download ZIP** and extract the folder. You need Python 3 and an existing Steam installation of the game.
 
-## Quick Setup
+1. Quit PUKEY. If you use NotProton, start the game once through Steam for Mac first, then quit the game and close all Wine sessions.
+2. Double-click **`Install Fix.command`** and choose the platform you use to play. If the game folder is shared between platforms, install the fix for only one at a time.
+3. Start the game through the same Steam client and check the first drink.
 
-1. Download and unzip the installer ZIP above.
-2. Quit the game and double-click **`Install Fix.command`** in the extracted folder.
-3. Launch the game from Windows Steam in CrossOver.
+| Platform | Steam client | How to remove the fix |
+| --- | --- | --- |
+| CrossOver | Windows Steam inside the bottle | Open `Uninstall Fix.command` and choose CrossOver. |
+| Whisky | Windows Steam inside the bottle | Open `Uninstall Fix Whisky.command` or choose Whisky in the regular uninstaller. |
+| NotProton | Steam for Mac | Quit all Wine sessions, open `Uninstall Fix.command` and choose NotProton. |
 
-To run the installer in Terminal, open the extracted folder in Terminal and run `bash "Install Fix.command"`.
+Whisky users can also open `Install Fix Whisky.command` directly. If you select a game folder manually, choose the same folder and bottle when uninstalling. To run the installer from Terminal, open the extracted folder and run `bash "Install Fix.command"`.
 
-## Uninstall
+## Updates and removal
 
-Quit the game and double-click **`Uninstall Fix.command`** if you used the installer. If you installed the fix manually, select the game's shipping EXE in **Wine Configuration → Applications** and remove the `version` override you added under **Libraries**, or restore its previous value. Remove the two DLLs you copied beside that EXE.
+Quit the game before changing the fix. Uninstall with the original platform before switching platforms. If NotProton reports an incomplete installation or an outdated Wine DLL, uninstall and install again. The installer stops if it detects modified DLLs. Back up any other mods before resolving a conflict.
 
-The installer saves the game's previous `version` setting so the uninstaller can restore it. Uninstall uses the record from the original installation and respects later edits to the setting.
+If you installed manually in CrossOver, select the game's shipping EXE in **Wine Configuration → Applications**, then restore the previous `version` setting in **Libraries**. Remove only the two DLLs you copied beside that EXE.
 
----
+## Contributors
 
-*If Steam updates or verifies the game files later, just run `Install Fix.command` again.*  
+Whisky support by [wonderwuffle](https://github.com/wonderwuffle) ([#5](https://github.com/Litehubs/pukey-crossover-video-fix/pull/5)). NotProton support by [Bejukoro](https://github.com/Bejukoro) ([#6](https://github.com/Litehubs/pukey-crossover-video-fix/pull/6)). The v0.3.0 pre-release includes [beiwater](https://github.com/beiwater)’s fix for resolution changes and checks for missing frame dimensions. The combined installer still needs in-game testing.
+
 *Based on [MacGameFix](https://github.com/MathiasKowoll/MacGameFix) and [ue5-media-wine-fix](https://github.com/makabaka1880/ue5-media-wine-fix) · [GPL-3.0](LICENSE)*

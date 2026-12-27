@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""Beginner-friendly installer, status checker, and uninstaller for the
-PUKEY GODDESS SHOT TRICK CrossOver video fix.
-
-Automates all manual steps from the README:
-1. Verifies (or downloads) the patched version.dll against SHA256SUMS.
-2. Finds PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe in CrossOver bottles.
-3. Checks system32/version.dll export compatibility using source/pe.py.
-4. Safeguards existing mods and backs up any prior Wine override.
-5. Copies version.dll + version_real.dll and configures the per-EXE
-   native,builtin Wine override via CrossOver's wine CLI.
-"""
+"""Manage the PUKEY video fix on CrossOver, Whisky and NotProton."""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import glob
 import hashlib
 import json
 import os
+import plistlib
 import re
+import stat
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +54,7 @@ class GameTarget:
     bottle_name: str
     bottle_dir: Path
     exe_path: Path
+    platform: str = "crossover"
 
     @property
     def win64_dir(self) -> Path:
@@ -254,7 +249,7 @@ def resolve_windows_path(bottle_dir: Path, win_path: str) -> Path | None:
 
 
 def steam_library_dirs(bottle_dir: Path) -> list[Path]:
-    """Find Steam library directories inside a CrossOver bottle."""
+    """Find Steam library directories inside a Windows Steam bottle."""
     steam_candidates = [
         bottle_dir / "drive_c/Program Files (x86)/Steam",
         bottle_dir / "drive_c/Program Files/Steam",
@@ -283,16 +278,124 @@ def steam_library_dirs(bottle_dir: Path) -> list[Path]:
     return libs
 
 
-def find_game_targets(bottle_filter: str | None = None) -> list[GameTarget]:
-    """Locate PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe across CrossOver bottles."""
+WHISKY_IDS = ("com.isaacmarovitz.Whisky", "com.franke.Whisky")
+NP_STATE = ".pukey-notproton.json"
+
+
+def whisky_roots():
+    for bundle in WHISKY_IDS:
+        container = Path.home() / "Library/Containers" / bundle
+        for root in (container / "Bottles", container / "Data/Bottles"):
+            if root.is_dir():
+                yield bundle, root
+
+
+def whisky_bottles() -> list[Path]:
+    return sorted({p.resolve() for _, root in whisky_roots()
+                   for p in root.iterdir() if (p / "drive_c").is_dir()})
+
+
+def whisky_wine(bottle: Path) -> Path:
+    # A symlinked bottle can live on an external drive. Compare actual roots.
+    owners = {bundle for bundle, root in whisky_roots()
+              if any(p.resolve() == bottle.resolve() for p in root.iterdir())}
+    if len(owners) > 1:
+        raise FixError("Both Whisky variants reference this bottle. Select a unique bottle.")
+    runtimes = {}
+    for bundle in owners or WHISKY_IDS:
+        folder = Path.home() / "Library/Application Support" / bundle / "Libraries/Wine/bin"
+        for name in ("wine64", "wine"):
+            binary = folder / name
+            if binary.is_file() and os.access(binary, os.X_OK):
+                runtimes[bundle] = binary
+                break
+    if owners and runtimes:
+        return next(iter(runtimes.values()))
+    # Some distributions put Wine inside the matching application.
+    for parent in (Path("/Applications"), Path.home() / "Applications"):
+        for app in sorted(parent.glob("Whisky*.app")):
+            try:
+                with (app / "Contents/Info.plist").open("rb") as f:
+                    bundle = plistlib.load(f).get("CFBundleIdentifier")
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                continue
+            if bundle not in (owners or WHISKY_IDS) or bundle in runtimes:
+                continue
+            resources = app / "Contents/Resources"
+            for folder in (resources, resources / "Libraries/Wine/bin"):
+                for name in ("wine64", "wine"):
+                    binary = folder / name
+                    if binary.is_file() and os.access(binary, os.X_OK):
+                        runtimes.setdefault(bundle, binary)
+    if len(runtimes) != 1:
+        raise FixError("No unique matching Whisky Wine. Check this bottle in Whisky.")
+    return next(iter(runtimes.values()))
+
+
+@dataclass(frozen=True)
+class WineRuntime:
+    binary: Path
+    platform: str
+
+
+def runtime(target: GameTarget) -> WineRuntime:
+    if target.platform == "whisky":
+        return WineRuntime(whisky_wine(target.bottle_dir), "whisky")
+    return WineRuntime(find_crossover_wine(), "crossover")
+
+
+@contextmanager
+def exclusive(fd, title):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise FixError(f"{title} is busy. Close it and retry.") from exc
+    try:
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def game_access(target: GameTarget):
+    # Also serialize different install backends sharing the same physical EXE.
+    with target.exe_path.open("rb") as exe, exclusive(exe, "The game folder"):
+        own = target.backup_path
+        other = target.win64_dir / NP_STATE
+        if target.platform == "notproton":
+            own, other = other, own
+        if other.exists() or other.is_symlink():
+            raise FixError(f"Another installer already manages this folder ({other.name}). "
+                           "Uninstall with the original platform first.")
+        if own.is_symlink() or (own.exists() and not own.is_file()):
+            raise FixError(f"Invalid installation record: {own}")
+        yield
+
+
+def select_platform(args: argparse.Namespace) -> str:
+    if args.platform:
+        return args.platform
+    if os.environ.get("PUKEY_FIX_WHISKY") == "1":
+        return "whisky"
+    if args.bottle or args.yes or not args.pause:
+        return "crossover"
+    choices = {"1": "crossover", "2": "notproton", "3": "whisky"}
+    choice = input("1) CrossOver   2) NotProton   3) Whisky   [Enter to cancel]: ").strip()
+    if choice not in choices:
+        raise FixError("Cancelled without changes.")
+    return choices[choice]
+
+
+def find_game_targets(bottle_filter: str | None = None, platform: str = "crossover") -> list[GameTarget]:
+    """Look in the selected platform’s Windows Steam libraries."""
     targets: list[GameTarget] = []
-    for bottle in list_bottles():
+    for bottle in (whisky_bottles() if platform == "whisky" else list_bottles()):
         if bottle_filter and bottle.name.lower() != bottle_filter.lower():
             continue
         for lib in steam_library_dirs(bottle):
             exe = lib / "steamapps/common/PUKEY_GODDESS_SHOT_TRICK" / GAME_SUBPATH
             if exe.is_file():
-                targets.append(GameTarget(bottle.name, bottle, exe))
+                targets.append(GameTarget(bottle.name, bottle, exe, platform))
                 break
     return targets
 
@@ -308,9 +411,9 @@ def parse_user_path(raw: str) -> Path:
     return Path(text).expanduser()
 
 
-def prompt_manual_target() -> GameTarget:
+def prompt_manual_target(platform: str) -> GameTarget:
     """Interactive fallback if auto-detection cannot find the game."""
-    print("\nCould not find PUKEY GODDESS SHOT TRICK automatically in your CrossOver bottles.")
+    print("\nCould not find PUKEY GODDESS SHOT TRICK automatically in your bottles.")
     print("Tip: In Windows Steam, right-click the game -> Manage -> Browse local files.")
 
     while True:
@@ -332,47 +435,41 @@ def prompt_manual_target() -> GameTarget:
             break
         print(f"   Could not find {GAME_EXE_NAME} inside: {p}")
 
-    # Infer bottle if the path is already inside a bottle's drive_c.
-    for bottle in list_bottles():
-        try:
-            exe.resolve().relative_to(bottle.resolve())
-            return GameTarget(bottle.name, bottle, exe)
-        except ValueError:
-            pass
-
-    bottles = list_bottles()
+    bottles = whisky_bottles() if platform == "whisky" else list_bottles()
+    for bottle in bottles:
+        if (bottle.resolve() / "drive_c") in exe.resolve().parents:
+            return GameTarget(bottle.name, bottle, exe, platform)
     if not bottles:
-        raise FixError("No CrossOver bottles were found.")
-    if len(bottles) == 1:
-        chosen = bottles[0]
-    else:
-        print("\nWhich CrossOver bottle do you use to run this game?")
-        for idx, b in enumerate(bottles, 1):
-            print(f"  {idx}. {b.name}")
-        while True:
-            ans = input("Enter number: ").strip()
-            if ans.isdigit() and 1 <= int(ans) <= len(bottles):
-                chosen = bottles[int(ans) - 1]
-                break
-            print("Please enter a valid number.")
-    return GameTarget(chosen.name, chosen, exe)
+        raise FixError(f"No bottles found for {platform}.")
+    if platform == "whisky" and any(p.name == "drive_c" for p in exe.resolve().parents):
+        raise FixError("The game's bottle is outside the known Whisky roots. Check the bottle in Whisky.")
+    if len(bottles) == 1 and platform == "crossover":
+        return GameTarget(bottles[0].name, bottles[0], exe, platform)
+    print("Select the bottle that uses this external library.")
+    for idx, bottle in enumerate(bottles, 1):
+        print(f"  {idx}. {bottle}")
+    ans = input("Bottle number [Enter to cancel]: ").strip()
+    if not ans.isdigit() or not 1 <= int(ans) <= len(bottles):
+        raise FixError("No bottle selected.")
+    chosen = bottles[int(ans) - 1]
+    return GameTarget(chosen.name, chosen, exe, platform)
 
 
-def choose_target(targets: list[GameTarget], non_interactive: bool) -> GameTarget:
+def choose_target(targets: list[GameTarget], non_interactive: bool, platform: str) -> GameTarget:
     if len(targets) == 1:
         return targets[0]
     if not targets:
         if non_interactive:
             raise FixError(
-                f"Could not find {GAME_EXE_NAME} in any CrossOver bottle."
+                f"Could not find {GAME_EXE_NAME} in any {platform} bottle."
             )
-        return prompt_manual_target()
+        return prompt_manual_target(platform)
     if non_interactive:
         names = ", ".join(t.bottle_name for t in targets)
         raise FixError(
             f"Found the game in multiple bottles ({names}). Pass --bottle <name>."
         )
-    print("\nFound the game in multiple CrossOver bottles:")
+    print("\nFound the game in multiple bottles:")
     for idx, t in enumerate(targets, 1):
         print(f"  {idx}. {t.bottle_name} ({t.win64_dir})")
     while True:
@@ -396,30 +493,52 @@ def ensure_game_not_running() -> None:
         )
 
 
-def run_wine_reg(wine_bin: Path, bottle_dir: Path, reg_args: list[str]) -> subprocess.CompletedProcess[str]:
+def run_wine_reg(wine_bin: WineRuntime, bottle_dir: Path, reg_args: list[str]) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    env["CX_BOTTLE_PATH"] = str(bottle_dir.parent)
-    return subprocess.run(
-        [str(wine_bin), "--bottle", bottle_dir.name, "reg", *reg_args],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    cmd = [str(wine_bin.binary)]
+    if wine_bin.platform == "whisky":
+        env["WINEPREFIX"] = str(bottle_dir.resolve())
+        env["PATH"] = str(wine_bin.binary.parent) + os.pathsep + env.get("PATH", "")
+    else:
+        env["CX_BOTTLE_PATH"] = str(bottle_dir.parent)
+        cmd.extend(["--bottle", bottle_dir.name])
+    return subprocess.run(cmd + ["reg", *reg_args], env=env, capture_output=True,
+                          text=True, errors="replace", check=False)
 
 
-def query_version_override(wine_bin: Path, bottle_dir: Path) -> str | None:
+def query_version_override(wine_bin: WineRuntime, bottle_dir: Path) -> str | None:
     res = run_wine_reg(wine_bin, bottle_dir, ["query", REG_KEY, "/v", "version"])
+    if res.returncode == 1:
+        # Distinguish an absent value from a failed Wine invocation without
+        # matching localized error strings. Verify using the nearest readable key.
+        key = REG_KEY
+        child = None
+        while "\\" in key:
+            listing = run_wine_reg(wine_bin, bottle_dir, ["query", key])
+            if listing.returncode == 0:
+                lines = [s.strip().casefold().replace("hkey_current_user\\", "hkcu\\", 1)
+                         for s in listing.stdout.splitlines() if s.strip()]
+                if key.casefold() not in lines:
+                    break
+                if child is not None:
+                    if child.casefold() not in lines:
+                        return None
+                elif not any(re.match(r"^version\s+reg_", s) for s in lines):
+                    return None
+                break
+            if listing.returncode != 1:
+                break
+            child, key = key, key.rsplit("\\", 1)[0]
     if res.returncode != 0:
-        return None
+        raise FixError("Could not read the Wine setting. Check the bottle before retrying.")
     for line in res.stdout.splitlines():
         m = re.match(r"^\s*version\s+REG_SZ\s+(.+?)\s*$", line, re.IGNORECASE)
         if m:
             return m.group(1)
-    return None
+    raise FixError("Could not parse the Wine setting. No changes made.")
 
 
-def set_version_override(wine_bin: Path, bottle_dir: Path, value: str) -> None:
+def set_version_override(wine_bin: WineRuntime, bottle_dir: Path, value: str) -> None:
     res = run_wine_reg(
         wine_bin,
         bottle_dir,
@@ -427,18 +546,18 @@ def set_version_override(wine_bin: Path, bottle_dir: Path, value: str) -> None:
     )
     if res.returncode != 0:
         raise FixError(
-            "Failed to configure Wine DLL override via CrossOver.\n"
+            "Failed to configure Wine DLL override.\n"
             f"   Details: {(res.stderr or res.stdout).strip()}"
         )
 
 
-def delete_version_override(wine_bin: Path, bottle_dir: Path) -> bool:
+def delete_version_override(wine_bin: WineRuntime, bottle_dir: Path) -> bool:
     if query_version_override(wine_bin, bottle_dir) != FIX_VERSION_OVERRIDE:
         return False
     res = run_wine_reg(wine_bin, bottle_dir, ["delete", REG_KEY, "/v", "version", "/f"])
     if res.returncode != 0:
         raise FixError(
-            "Failed to remove Wine DLL override via CrossOver.\n"
+            "Failed to remove Wine DLL override.\n"
             f"   Details: {(res.stderr or res.stdout).strip()}"
         )
     return True
@@ -463,7 +582,7 @@ def verify_exports_compatible(patch_dll: Path, system32_dll: Path) -> int:
 def inspect_fix_log(bottle_dir: Path) -> None:
     log_path = bottle_dir / LOG_REL_PATH
     if not log_path.is_file():
-        print("   Video log: Not created yet (launch the game once in CrossOver to generate it).")
+        print("   Video log: Not created yet (launch the game once from this bottle to generate it).")
         return
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     pixel_lines = [ln for ln in lines if "there are pixels in it" in ln]
@@ -486,6 +605,8 @@ def read_backup(target: GameTarget) -> dict | None:
     previous_override = backup["previous_version_override"]
     if previous_override is not None and not isinstance(previous_override, str):
         raise FixError(f"Invalid Wine override in the installer backup at {target.backup_path}.")
+    if backup.get("platform", target.platform) != target.platform:
+        raise FixError("This folder is managed by another platform. Use the original uninstaller.")
     if backup.get("bottle_name") != target.bottle_name or backup.get(
         "bottle_dir", str(target.bottle_dir.resolve())
     ) != str(target.bottle_dir.resolve()):
@@ -498,17 +619,13 @@ def print_banner(title: str) -> None:
     print(f"\n{bar}\n  {title}\n{bar}")
 
 
-def cmd_install(args: argparse.Namespace) -> None:
-    print_banner(f"{GAME_NAME} - Video Fix Installer")
+def cmd_install(target: GameTarget, wine_bin: WineRuntime) -> None:
+    platform = "Whisky" if target.platform == "whisky" else "CrossOver"
+    print_banner(f"{GAME_NAME} - {platform} Video Fix Installer")
     ensure_game_not_running()
-
     print("\n1. Checking patch file (version.dll)...")
     patch_sha = ensure_patch_dll()
-
-    print("\n2. Finding your game in CrossOver...")
-    wine_bin = find_crossover_wine()
-    targets = find_game_targets(args.bottle)
-    target = choose_target(targets, args.yes)
+    print(f"\n2. Using {platform}...")
     print(f"   Bottle:      {target.bottle_name}")
     print(f"   Game folder: {target.win64_dir}")
 
@@ -565,6 +682,7 @@ def cmd_install(args: argparse.Namespace) -> None:
     print("\n5. Installing fix...")
     if existing_backup is None:
         backup_data = {
+            "platform": target.platform,
             "bottle_name": target.bottle_name,
             "bottle_dir": str(target.bottle_dir.resolve()),
             "patch_sha256": patch_sha,
@@ -574,7 +692,7 @@ def cmd_install(args: argparse.Namespace) -> None:
         target.backup_path.write_text(json.dumps(backup_data, indent=2) + "\n", encoding="utf-8")
 
     if not dst_proxy.is_file() or sha256_file(dst_proxy) != patch_sha:
-        shutil.copy2(PATCH_DLL_PATH, dst_proxy)
+        shutil.copyfile(PATCH_DLL_PATH, dst_proxy)
         if sha256_file(dst_proxy) != patch_sha:
             raise FixError("Copied version.dll failed verification.")
         print("   - Copied version.dll next to the game executable.")
@@ -582,7 +700,7 @@ def cmd_install(args: argparse.Namespace) -> None:
         print("   - version.dll already up to date.")
 
     if not dst_real.is_file() or sha256_file(dst_real) != sys_sha:
-        shutil.copy2(target.system32_version_dll, dst_real)
+        shutil.copyfile(target.system32_version_dll, dst_real)
         if sha256_file(dst_real) != sys_sha:
             raise FixError("Copied version_real.dll failed verification.")
         print("   - Copied bottle's system32/version.dll -> version_real.dll.")
@@ -601,25 +719,19 @@ def cmd_install(args: argparse.Namespace) -> None:
     else:
         print("   - Wine DLL override already set to native,builtin.")
 
+    uninstall = "Uninstall Fix Whisky.command" if target.platform == "whisky" else "Uninstall Fix.command"
     print_banner("DONE! Fix Installed Successfully")
     print(
         "\nNext steps:\n"
-        "  1. Open CrossOver and launch PUKEY GODDESS SHOT TRICK from Windows Steam.\n"
+        f"  1. Open {platform} and launch PUKEY GODDESS SHOT TRICK from Windows Steam.\n"
         "  2. Check that Femme Soule appears and the game continues after the first drink.\n"
-        "  3. To undo anytime, double-click 'Uninstall Fix.command'.\n"
+        f"  3. To undo anytime, double-click '{uninstall}'.\n"
     )
 
 
-def cmd_uninstall(args: argparse.Namespace) -> None:
+def cmd_uninstall(target: GameTarget, wine_bin: WineRuntime) -> None:
     print_banner(f"{GAME_NAME} - Uninstall Video Fix")
     ensure_game_not_running()
-
-    wine_bin = find_crossover_wine()
-    targets = find_game_targets(args.bottle)
-    if not targets:
-        raise FixError("Could not find the game in your CrossOver bottles.")
-    target = choose_target(targets, args.yes)
-
     print(f"\nBottle:      {target.bottle_name}")
     print(f"Game folder: {target.win64_dir}\n")
 
@@ -666,46 +778,236 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
     print_banner("DONE! Fix Cleanly Removed")
 
 
-def cmd_status(args: argparse.Namespace) -> None:
+def cmd_status(target: GameTarget, wine_bin: WineRuntime) -> None:
     print_banner(f"{GAME_NAME} - Fix Status")
-    wine_bin = find_crossover_wine()
-    targets = find_game_targets(args.bottle)
-    if not targets:
-        raise FixError("Could not find the game in any CrossOver bottle.")
-
     patch_sha = expected_patch_sha256()
+    print(f"\nBottle:      {target.bottle_name}")
+    print(f"Game folder: {target.win64_dir}")
+    dst_proxy = target.win64_dir / "version.dll"
+    dst_real = target.win64_dir / "version_real.dll"
+    sys_sha = sha256_file(target.system32_version_dll) if target.system32_version_dll.is_file() else None
+    proxy_ok = dst_proxy.is_file() and sha256_file(dst_proxy) == patch_sha
+    real_ok = dst_real.is_file() and sys_sha is not None and sha256_file(dst_real) == sys_sha
+    override = query_version_override(wine_bin, target.bottle_dir)
+    print(f"   version.dll:      {'OK' if proxy_ok else 'MISSING or DIFFERENT'}")
+    print(f"   version_real.dll: {'OK' if real_ok else 'MISSING or MISMATCHED'}")
+    print(f"   Wine override:    {override or '(not set)'}")
+    inspect_fix_log(target.bottle_dir)
+
+
+def manage_bottle(args: argparse.Namespace) -> None:
+    targets = find_game_targets(args.bottle, args.platform)
+    if not targets and args.bottle:
+        raise FixError("Game not found in the requested bottle.")
+    if args.action != "status" or not targets:
+        targets = [choose_target(targets, args.yes, args.platform)]
+    command = {"install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status}[args.action]
     for target in targets:
-        print(f"\nBottle:      {target.bottle_name}")
-        print(f"Game folder: {target.win64_dir}")
-        dst_proxy = target.win64_dir / "version.dll"
-        dst_real = target.win64_dir / "version_real.dll"
-        sys_sha = sha256_file(target.system32_version_dll) if target.system32_version_dll.is_file() else None
-        proxy_ok = dst_proxy.is_file() and sha256_file(dst_proxy) == patch_sha
-        real_ok = dst_real.is_file() and sys_sha is not None and sha256_file(dst_real) == sys_sha
-        override = query_version_override(wine_bin, target.bottle_dir)
-        print(f"   version.dll:      {'OK' if proxy_ok else 'MISSING or DIFFERENT'}")
-        print(f"   version_real.dll: {'OK' if real_ok else 'MISSING or MISMATCHED'}")
-        print(f"   Wine override:    {override or '(not set)'}")
-        inspect_fix_log(target.bottle_dir)
+        with game_access(target):
+            command(target, runtime(target))
+
+
+NP_ID = "4150720"
+NP_FOLDER = "PUKEY_GODDESS_SHOT_TRICK"
+NP_KEY = ("[" + REG_KEY[5:].replace("\\", "\\\\") + "]").encode()
+NP_VALUE = b'"version"="native,builtin"'
+
+
+def np_target(steam: Path) -> GameTarget:
+    libraries = {steam.resolve()}
+    vdf = steam / "steamapps/libraryfolders.vdf"
+    if vdf.is_file():
+        for name in re.findall(r'"path"\s+"([^"]+)"', vdf.read_text()):
+            if Path(name).is_absolute():
+                libraries.add(Path(name).resolve())
+    games = []
+    for library in libraries:
+        apps = library / "steamapps"
+        manifest = apps / f"appmanifest_{NP_ID}.acf"
+        if not manifest.is_file():
+            continue
+        text = manifest.read_text()
+        if (re.findall(r'(?i)"appid"\s+"([^"]+)"', text) != [NP_ID] or
+                re.findall(r'(?i)"installdir"\s+"([^"]+)"', text) != [NP_FOLDER]):
+            raise FixError("Unexpected PUKEY Steam manifest.")
+        data = apps / "compatdata" / NP_ID
+        exe = apps / "common" / NP_FOLDER / GAME_SUBPATH
+        if not exe.is_file() or not (data / "notproton-build").is_file():
+            raise FixError("Launch PUKEY with NotProton once, then quit the game.")
+        for path in (exe, data / "pfx/user.reg"):
+            if path.resolve() != path or not path.is_file():
+                raise FixError(f"Missing or linked path: {path}")
+        games.append(GameTarget(NP_ID, data / "pfx", exe, "notproton"))
+    if len(games) != 1:
+        raise FixError("Expected exactly one Steam installation of PUKEY (4150720).")
+    return games[0]
+
+
+def np_registry(raw: bytes, remove: bool) -> bytes:
+    if not raw.startswith(b"WINE REGISTRY Version 2\n"):
+        raise FixError("Unknown Wine registry format.")
+    # Match section headers only. Wine may append timestamps or #time lines.
+    # The final value can legally end at EOF without a line terminator.
+    sections = list(re.finditer(rb"(?im)^" + re.escape(NP_KEY) + rb"[^\n]*(?:\n|\Z)", raw))
+    if raw.lower().count(NP_KEY.lower()) != len(sections) or len(sections) > 1:
+        raise FixError("Ambiguous Wine settings.")
+    if not sections:
+        if remove:
+            return raw
+        pos = raw.find(b"\n[")
+        if pos < 0:
+            raise FixError("Missing Wine registry sections.")
+        return raw[:pos+1] + NP_KEY + b"\n" + NP_VALUE + b"\n\n" + raw[pos+1:]
+    section = sections[0]
+    following = re.compile(rb"(?m)^\[").search(raw, section.end())
+    end = following.start() if following else len(raw)
+    lines = raw[section.end():end].splitlines(keepends=True)
+    values = [line for line in lines if line.lower().startswith(b'"version"')]
+    if len(values) > 1:
+        raise FixError("Ambiguous Wine settings.")
+    if not values or values[0].rstrip(b"\r\n") != NP_VALUE:
+        if remove:
+            return raw  # The user edited or removed the override after installing.
+        raise FixError("Existing per-game overrides differ. No settings changed.")
+    if not remove:
+        return raw
+    keep = [line for line in lines if line != values[0]]
+    replacement = section.group() + b"".join(keep) if any(
+        line.strip() and not line.startswith(b"#time=") for line in keep) else b""
+    return raw[:section.start()] + replacement + raw[end:]
+
+
+@contextmanager
+def notproton_lock(target: GameTarget):
+    # Use the same persistent lock file as NotProton, including during prefix rebuilds.
+    path = target.bottle_dir.parent / ".notproton-prefix.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise FixError("Invalid NotProton lock file.")
+        with exclusive(fd, "This NotProton prefix"):
+            yield
+    finally:
+        os.close(fd)
+
+
+def manage_notproton(action: str, steam: Path) -> None:
+    target = np_target(steam)
+    with game_access(target):
+        if action == "status":
+            update_notproton(action, target)
+            return
+        with notproton_lock(target):
+            update_notproton(action, target)
+
+
+def update_notproton(action: str, target: GameTarget) -> None:
+    folder = target.win64_dir
+    reg = target.bottle_dir / "user.reg"
+    state = folder / NP_STATE
+    files = {folder / "version_real.dll": target.system32_version_dll,
+             folder / "version.dll": PATCH_DLL_PATH}
+
+    def verify_owned(path: Path, hashes: dict) -> None:
+        if path.is_symlink() or (path.exists() and sha256_file(path) != hashes[path.name]):
+            raise FixError(f"Modified file preserved: {path}")
+
+    def verify_package() -> None:
+        if not PATCH_DLL_PATH.is_file() or sha256_file(PATCH_DLL_PATH) != expected_patch_sha256():
+            raise FixError("Missing or invalid version.dll.")
+        verify_exports_compatible(PATCH_DLL_PATH, target.system32_version_dll)
+
+    print(f"PUKEY ({NP_ID}): {folder}")
+    for path in [state, *files]:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise FixError(f"Unsafe destination: {path}")
+    raw = reg.read_bytes()
+    installed = state.exists()
+    if installed:
+        try:
+            hashes = json.loads(state.read_text())
+        except ValueError as err:
+            raise FixError("Invalid patch record.") from err
+        if not isinstance(hashes, dict) or set(hashes) != {p.name for p in files}:
+            raise FixError("Unexpected patch record.")
+        for path in files:
+            verify_owned(path, hashes)
+    elif any(path.exists() for path in files) or NP_KEY.lower() in raw.lower():
+        raise FixError("Existing DLL or Wine settings found. Refusing to overwrite.")
+    if action == "status" or (action == "install" and installed):
+        if installed:
+            if not all(p.is_file() for p in files) or np_registry(raw, False) != raw:
+                raise FixError("Incomplete patch. Uninstall before reinstalling.")
+            verify_package()
+            if any(sha256_file(src) != hashes[dst.name] for dst, src in files.items()):
+                raise FixError("Wine or the fix changed. Uninstall and reinstall for NotProton.")
+        print("Installed." if installed else "Not installed.")
+        return
+    if action == "uninstall" and not installed:
+        print("Already uninstalled.")
+        return
+    ensure_game_not_running()
+    if subprocess.run(["pgrep", "-ix", "wineserver.*"], capture_output=True).returncode != 1:
+        raise FixError("Quit Wine and NotProton games and wait for wineserver to exit.")
+    removing = action == "uninstall"
+    updated = np_registry(raw, removing)
+    if removing:
+        for path in files:
+            verify_owned(path, hashes)
+    else:
+        verify_package()
+        hashes = {dst.name: sha256_file(src) for dst, src in files.items()}
+    with tempfile.TemporaryDirectory(dir=reg.parent) as tmp:
+        new = Path(tmp) / "user.reg"
+        new.write_bytes(updated)
+        new.chmod(reg.stat().st_mode & 0o777)
+        created = []
+        try:
+            if not removing:
+                for dst, src in files.items():
+                    with src.open("rb") as reader, dst.open("xb") as writer:
+                        created.append(dst)
+                        shutil.copyfileobj(reader, writer)
+                    if sha256_file(dst) != hashes[dst.name]:
+                        raise FixError("DLL copy verification failed.")
+                with state.open("x") as record:
+                    created.append(state)
+                    json.dump(hashes, record)
+            if reg.read_bytes() != raw:
+                raise FixError("Wine registry changed. Please retry.")
+            if updated != raw:
+                new.replace(reg)
+        except BaseException:
+            for path in reversed(created):
+                path.unlink(missing_ok=True)
+            raise
+    if removing:
+        for path in reversed(files):
+            verify_owned(path, hashes)
+            path.unlink(missing_ok=True)
+        state.unlink()
+    print("Uninstalled." if removing else "Installed. Launch PUKEY from Steam.")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=f"{GAME_NAME} CrossOver fix manager")
+    parser = argparse.ArgumentParser(description=f"{GAME_NAME} CrossOver / Whisky / NotProton fix manager")
     parser.add_argument("action", choices=["install", "uninstall", "status"])
-    parser.add_argument("--bottle", help="CrossOver bottle name")
+    parser.add_argument("--platform", choices=["crossover", "whisky", "notproton"], help="Select installer backend")
+    parser.add_argument("--bottle", help="CrossOver or Whisky bottle name")
     parser.add_argument("--yes", action="store_true", help="Non-interactive mode")
     parser.add_argument("--pause", action="store_true", help="Wait for Return before exiting")
     args = parser.parse_args()
 
     exit_code = 0
     try:
-        if args.action == "install":
-            cmd_install(args)
-        elif args.action == "uninstall":
-            cmd_uninstall(args)
+        args.platform = select_platform(args)
+        if args.platform == "notproton":
+            if args.bottle:
+                raise FixError("--bottle only applies to CrossOver or Whisky.")
+            manage_notproton(args.action, Path.home() / "Library/Application Support/Steam")
         else:
-            cmd_status(args)
-    except FixError as err:
+            manage_bottle(args)
+    except (FixError, OSError, EOFError) as err:
         print(f"\nERROR: {err}\n", file=sys.stderr)
         exit_code = 1
     except KeyboardInterrupt:
